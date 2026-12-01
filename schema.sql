@@ -523,3 +523,174 @@ EXEC @rc = sp_DeleteMember @mem_id = 'M00007'   -- the Pending member created in
 SELECT @rc AS ReturnCode
 */
 GO
+
+/**=================================================**/
+/** RESERVATION                                     **/
+/** Student: S10273523H - Ng Kai Jie Keith          **/
+/** Stored Procedure: uspReserveBike                **/
+/**=================================================**/
+IF EXISTS (SELECT * FROM SYSOBJECTS WHERE NAME='uspReserveBike' AND TYPE='P')
+DROP PROCEDURE uspReserveBike
+GO
+
+CREATE PROCEDURE uspReserveBike
+    @memberid   CHAR(6),
+    @catid      CHAR(2),
+    @stationid  CHAR(3),
+    @startdate  SMALLDATETIME,
+    @duration   TINYINT,
+    @rentid     INT OUTPUT,     -- new rent_id if successful
+    @bikeid     CHAR(5) OUTPUT  -- bike assigned if successful
+AS
+BEGIN
+    SET NOCOUNT ON
+    SET @rentid = NULL
+    SET @bikeid = NULL
+
+    DECLARE @status VARCHAR(15), @dob SMALLDATETIME, @memlicence VARCHAR(2)
+    DECLARE @catlicence CHAR(2), @dailyrate SMALLMONEY
+    DECLARE @expectedreturn SMALLDATETIME, @estcost SMALLMONEY
+
+    -- 1. Null / basic input checks
+    IF @memberid IS NULL OR @catid IS NULL OR @stationid IS NULL
+       OR @startdate IS NULL OR @duration IS NULL
+    BEGIN
+        PRINT 'Error: All parameters must be provided.'
+        RETURN -1
+    END
+
+    IF @duration < 1
+    BEGIN
+        PRINT 'Error: Duration must be at least 1 day.'
+        RETURN -2
+    END
+
+    -- 2. Member checks
+    SELECT @status = mem_status, @dob = mem_dob, @memlicence = mem_licence_class
+    FROM Member WHERE mem_id = @memberid
+
+    IF @status IS NULL
+    BEGIN
+        PRINT 'Error: Member ' + @memberid + ' does not exist.'
+        RETURN -3
+    END
+
+    IF @status <> 'Active'
+    BEGIN
+        PRINT 'Error: Member status is ' + @status + '. Only Active members can reserve.'
+        RETURN -4
+    END
+
+    -- age must be 22 to 65 (inclusive) on the start date
+    IF NOT (@dob <= DATEADD(YEAR, -22, @startdate) AND @dob > DATEADD(YEAR, -66, @startdate))
+    BEGIN
+        PRINT 'Error: Member must be between 22 and 65 years old to rent.'
+        RETURN -5
+    END
+
+    -- 3. Category and station checks
+    SELECT @catlicence = cat_licence_class, @dailyrate = cat_rental_rate
+    FROM BikeCategory WHERE cat_id = @catid
+
+    IF @catlicence IS NULL
+    BEGIN
+        PRINT 'Error: Bike category ' + @catid + ' does not exist.'
+        RETURN -6
+    END
+
+    IF NOT EXISTS (SELECT 1 FROM BikeStation WHERE stat_id = @stationid)
+    BEGIN
+        PRINT 'Error: Station ' + @stationid + ' does not exist.'
+        RETURN -7
+    END
+
+    -- 4. Licence check (class 2 > 2A > 2B, higher class can ride lower categories)
+    IF (CASE @memlicence WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 0 END)
+     < (CASE @catlicence WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 99 END)
+    BEGIN
+        PRINT 'Error: Member licence class ' + @memlicence
+            + ' is not qualified for category ' + @catid + ' (needs ' + @catlicence + ').'
+        RETURN -8
+    END
+
+    -- 5. Date / time checks
+    IF @startdate < GETDATE()
+    BEGIN
+        PRINT 'Error: Start date and time cannot be in the past.'
+        RETURN -9
+    END
+
+    IF CAST(@startdate AS TIME) < '07:00' OR CAST(@startdate AS TIME) > '19:00'
+    BEGIN
+        PRINT 'Error: Pickup time must be between 7:00am and 7:00pm.'
+        RETURN -10
+    END
+
+    -- expected return = 7pm on the last day of the booking
+    SET @expectedreturn = DATEADD(HOUR, 19,
+                            CAST(CAST(DATEADD(DAY, @duration - 1, @startdate) AS DATE) AS SMALLDATETIME))
+    SET @estcost = @duration * @dailyrate
+
+    -- 6. Find an available bike and insert (in a transaction to avoid double booking)
+    BEGIN TRY
+        BEGIN TRANSACTION
+
+        SELECT TOP 1 @bikeid = b.bike_id
+        FROM Motorbike b WITH (UPDLOCK, HOLDLOCK)
+        WHERE b.bike_category = @catid
+          AND b.bike_station  = @stationid
+          AND b.bike_status   = 'Available'
+          AND NOT EXISTS (SELECT 1 FROM BikeRental r
+                          WHERE r.rent_bikeid = b.bike_id
+                            AND r.rent_start_date  < @expectedreturn
+                            AND r.rent_return_date > @startdate)
+        ORDER BY b.bike_id
+
+        IF @bikeid IS NULL
+        BEGIN
+            ROLLBACK TRANSACTION
+            PRINT 'Error: No available bike for that category, station and period.'
+            RETURN -11
+        END
+
+        -- return date, extra km and total cost are NOT NULL, so use placeholders
+        -- (expected return, 0 km, estimated cost) until the bike is returned
+        INSERT INTO BikeRental
+            (rent_start_date, rent_duration, rent_return_date, rent_extra_km,
+             rent_total_cost, rent_memberid, rent_bikeid)
+        VALUES
+            (@startdate, @duration, @expectedreturn, 0, @estcost, @memberid, @bikeid)
+
+        SET @rentid = SCOPE_IDENTITY()
+
+        COMMIT TRANSACTION
+        PRINT 'Reservation successful. Rent ID: ' + CAST(@rentid AS VARCHAR(10))
+            + ', Bike: ' + @bikeid
+        RETURN 0
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
+        PRINT 'Error: ' + ERROR_MESSAGE()
+        RETURN -99
+    END CATCH
+END
+GO
+
+/** Test cases (use future dates) **/
+DECLARE @rid INT, @bid CHAR(5), @rc INT
+
+-- success: M00003 (licence 2) books C3 at S01 (Ang Mo Kio)
+EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 08:00',2,@rid OUTPUT,@bid OUTPUT
+SELECT @rc AS ReturnCode, @rid AS RentID, @bid AS BikeID
+
+-- fail: Pending member
+EXEC @rc = uspReserveBike 'M00001','C1','S06','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- fail: licence 2B on category C3
+EXEC @rc = uspReserveBike 'M00002','C3','S01','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- fail: pickup before 7am
+EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 06:00',1,@rid OUTPUT,@bid OUTPUT
+-- fail: double booking (same bike, overlapping dates, only 1 C3 bike at S01)
+EXEC @rc = uspReserveBike 'M00006','C3','S01','2027/01/06 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- fail: no bike at station for that category
+EXEC @rc = uspReserveBike 'M00003','C3','S02','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+GO
