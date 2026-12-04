@@ -758,29 +758,82 @@ BEGIN
 END
 GO
 
+/**=====================================================**/
+/**  TEST SCRIPT: uspReserveBike                         **/
+/**  (run one block at a time for the demo)              **/
+/**  Uncomment to use. Tests change data, so do not      **/
+/**  leave them active in the final team script.         **/
+/**  Run E. CLEANUP after so the tests can be run again. **/
+/**=====================================================**/
 /*
--- TEST CASES (run one at a time for the demo, use future dates)
+-- A. SUCCESS (expect 0)
 DECLARE @rid INT, @bid CHAR(5), @rc INT
-
--- success: M00003 (licence 2) books C3 at S01 (expect 0)
-EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 08:00',2,@rid OUTPUT,@bid OUTPUT
+-- A1 valid: M00003 (licence 2) books C3 at S01 for 2 days, gets B0004
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/01/05 08:00', 2, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode, @rid AS RentID, @bid AS BikeID
+SELECT * FROM BikeRental WHERE rent_id = @rid   -- placeholders: return = due 7pm, 0 km, estimated cost
+-- A2 higher licence (2) can book lower category C1, gets B0001
+EXEC @rc = uspReserveBike 'M00003', 'C1', 'S06', '2027/01/05 09:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode, @rid AS RentID, @bid AS BikeID
+-- A3 same bike as A1, starting the day after it is due back (no overlap, so allowed)
+EXEC @rc = uspReserveBike 'M00006', 'C3', 'S01', '2027/01/07 08:00', 1, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode, @rid AS RentID, @bid AS BikeID
 
--- Pending member (expect -3)
-EXEC @rc = uspReserveBike 'M00001','C1','S06','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- B. INVALID INPUT (expect -1)
+-- B1 missing member id
+EXEC @rc = uspReserveBike NULL, 'C3', 'S01', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode
--- licence 2B on category C3 (expect -3)
-EXEC @rc = uspReserveBike 'M00002','C3','S01','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- B2 duration 0 days
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/01/05 08:00', 0, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode
--- pickup before 7am (expect -1)
-EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 06:00',1,@rid OUTPUT,@bid OUTPUT
+-- B3 start date in the past
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2025/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode
--- member not found (expect -2)
-EXEC @rc = uspReserveBike 'M99999','C3','S01','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- B4 pickup at 6am (too early)
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/01/05 06:00', 1, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode
--- double booking, only 1 C3 bike at S01 (expect -3)
-EXEC @rc = uspReserveBike 'M00006','C3','S01','2027/01/06 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- B5 pickup at 7:30pm (too late)
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/01/05 19:30', 1, @rid OUTPUT, @bid OUTPUT
 SELECT @rc AS ReturnCode
+
+-- C. NOT FOUND (expect -2)
+-- C1 member does not exist
+EXEC @rc = uspReserveBike 'M99999', 'C3', 'S01', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- C2 category does not exist
+EXEC @rc = uspReserveBike 'M00003', 'C9', 'S01', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- C3 station does not exist
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S99', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+
+-- D. BUSINESS RULES (expect -3)
+-- D1 Pending member
+EXEC @rc = uspReserveBike 'M00001', 'C1', 'S06', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- D2 under 22 / D3 over 65 (2 test members, removed in E. CLEANUP)
+INSERT INTO Member VALUES ('M90001', 'S9000001A', 'Young Tester', '2006/01/01', 'Test address', '90000001', 'young@test.com', '2', GETDATE(), 'Active', GETDATE())
+INSERT INTO Member VALUES ('M90002', 'S9000002B', 'Old Tester', '1950/01/01', 'Test address', '90000002', 'old@test.com', '2', GETDATE(), 'Active', GETDATE())
+EXEC @rc = uspReserveBike 'M90001', 'C1', 'S06', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+EXEC @rc = uspReserveBike 'M90002', 'C1', 'S06', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- D4 licence 2B booking C3 (needs class 2)
+EXEC @rc = uspReserveBike 'M00002', 'C3', 'S01', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- D5 double booking: only 1 C3 bike at S01 and A1 already has it (run A1 first)
+EXEC @rc = uspReserveBike 'M00006', 'C3', 'S01', '2027/01/06 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- D6 no C3 bike at S02 at all
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S02', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+-- D7 only C2 bike at S02 (B0006) is Not Available
+EXEC @rc = uspReserveBike 'M00003', 'C2', 'S02', '2027/01/05 08:00', 1, @rid OUTPUT, @bid OUTPUT
+SELECT @rc AS ReturnCode
+
+-- E. CLEANUP (removes the bookings from A and the test members from D)
+DELETE FROM BikeRental WHERE rent_start_date >= '2027/01/05' AND rent_start_date < '2027/01/08'
+DELETE FROM Member WHERE mem_id IN ('M90001', 'M90002')
 */
 GO
 
