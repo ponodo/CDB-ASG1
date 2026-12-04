@@ -528,12 +528,14 @@ GO
 /** RESERVATION                                     **/
 /** Student: S10273523H - Ng Kai Jie Keith          **/
 /** Stored Procedure: uspReserveBike                **/
+/** Return codes: 0 ok, -1 invalid input,           **/
+/**   -2 not found, -3 business rule, -99 error     **/
 /**=================================================**/
-IF EXISTS (SELECT * FROM SYSOBJECTS WHERE NAME='uspReserveBike' AND TYPE='P')
-DROP PROCEDURE uspReserveBike
+IF OBJECT_ID('dbo.uspReserveBike', 'P') IS NOT NULL
+    DROP PROCEDURE dbo.uspReserveBike
 GO
 
-CREATE PROCEDURE uspReserveBike
+CREATE PROCEDURE dbo.uspReserveBike
     @memberid   CHAR(6),
     @catid      CHAR(2),
     @stationid  CHAR(3),
@@ -548,82 +550,85 @@ BEGIN
     SET @bikeid = NULL
 
     DECLARE @status VARCHAR(15), @dob SMALLDATETIME, @memlicence VARCHAR(2)
-    DECLARE @catlicence CHAR(2), @dailyrate SMALLMONEY
+    DECLARE @catlicence VARCHAR(2), @dailyrate SMALLMONEY
     DECLARE @expectedreturn SMALLDATETIME, @estcost SMALLMONEY
+    DECLARE @msg VARCHAR(400)
 
-    -- 1. Null / basic input checks
+    ------------------------------------------------------
+    -- VALIDATION
+    ------------------------------------------------------
     IF @memberid IS NULL OR @catid IS NULL OR @stationid IS NULL
        OR @startdate IS NULL OR @duration IS NULL
     BEGIN
-        PRINT 'Error: All parameters must be provided.'
+        RAISERROR('All parameters must be provided.', 16, 1)
         RETURN -1
     END
 
     IF @duration < 1
     BEGIN
-        PRINT 'Error: Duration must be at least 1 day.'
-        RETURN -2
+        RAISERROR('Duration must be at least 1 day.', 16, 1)
+        RETURN -1
     END
 
-    -- 2. Member checks
+    IF @startdate < GETDATE()
+    BEGIN
+        RAISERROR('Start date and time cannot be in the past.', 16, 1)
+        RETURN -1
+    END
+
+    IF CAST(@startdate AS TIME) < '07:00' OR CAST(@startdate AS TIME) > '19:00'
+    BEGIN
+        RAISERROR('Pickup time must be between 7:00am and 7:00pm.', 16, 1)
+        RETURN -1
+    END
+
+    -- Member, category and station must exist
     SELECT @status = mem_status, @dob = mem_dob, @memlicence = mem_licence_class
     FROM Member WHERE mem_id = @memberid
 
     IF @status IS NULL
     BEGIN
-        PRINT 'Error: Member ' + @memberid + ' does not exist.'
-        RETURN -3
+        RAISERROR('Member %s does not exist.', 16, 1, @memberid)
+        RETURN -2
     END
 
+    SELECT @catlicence = RTRIM(cat_licence_class), @dailyrate = cat_rental_rate  -- RTRIM: CHAR(2) pads "2" to "2 "
+    FROM BikeCategory WHERE cat_id = @catid
+
+    IF @catlicence IS NULL
+    BEGIN
+        RAISERROR('Bike category %s does not exist.', 16, 1, @catid)
+        RETURN -2
+    END
+
+    IF NOT EXISTS (SELECT 1 FROM BikeStation WHERE stat_id = @stationid)
+    BEGIN
+        RAISERROR('Station %s does not exist.', 16, 1, @stationid)
+        RETURN -2
+    END
+
+    ------------------------------------------------------
+    -- BUSINESS RULES
+    ------------------------------------------------------
     IF @status <> 'Active'
     BEGIN
-        PRINT 'Error: Member status is ' + @status + '. Only Active members can reserve.'
-        RETURN -4
+        RAISERROR('Member %s is %s. Only Active members can reserve a motorbike.', 16, 1, @memberid, @status)
+        RETURN -3
     END
 
     -- age must be 22 to 65 (inclusive) on the start date
     IF NOT (@dob <= DATEADD(YEAR, -22, @startdate) AND @dob > DATEADD(YEAR, -66, @startdate))
     BEGIN
-        PRINT 'Error: Member must be between 22 and 65 years old to rent.'
-        RETURN -5
+        RAISERROR('Member must be between 22 and 65 years old to rent.', 16, 1)
+        RETURN -3
     END
 
-    -- 3. Category and station checks
-    SELECT @catlicence = cat_licence_class, @dailyrate = cat_rental_rate
-    FROM BikeCategory WHERE cat_id = @catid
-
-    IF @catlicence IS NULL
-    BEGIN
-        PRINT 'Error: Bike category ' + @catid + ' does not exist.'
-        RETURN -6
-    END
-
-    IF NOT EXISTS (SELECT 1 FROM BikeStation WHERE stat_id = @stationid)
-    BEGIN
-        PRINT 'Error: Station ' + @stationid + ' does not exist.'
-        RETURN -7
-    END
-
-    -- 4. Licence check (class 2 > 2A > 2B, higher class can ride lower categories)
+    -- licence check (class 2 > 2A > 2B, higher class can ride lower categories)
     IF (CASE @memlicence WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 0 END)
      < (CASE @catlicence WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 99 END)
     BEGIN
-        PRINT 'Error: Member licence class ' + @memlicence
-            + ' is not qualified for category ' + @catid + ' (needs ' + @catlicence + ').'
-        RETURN -8
-    END
-
-    -- 5. Date / time checks
-    IF @startdate < GETDATE()
-    BEGIN
-        PRINT 'Error: Start date and time cannot be in the past.'
-        RETURN -9
-    END
-
-    IF CAST(@startdate AS TIME) < '07:00' OR CAST(@startdate AS TIME) > '19:00'
-    BEGIN
-        PRINT 'Error: Pickup time must be between 7:00am and 7:00pm.'
-        RETURN -10
+        RAISERROR('Licence class %s is not qualified for category %s (needs class %s).', 16, 1, @memlicence, @catid, @catlicence)
+        RETURN -3
     END
 
     -- expected return = 7pm on the last day of the booking
@@ -631,7 +636,9 @@ BEGIN
                             CAST(CAST(DATEADD(DAY, @duration - 1, @startdate) AS DATE) AS SMALLDATETIME))
     SET @estcost = @duration * @dailyrate
 
-    -- 6. Find an available bike and insert (in a transaction to avoid double booking)
+    ------------------------------------------------------
+    -- ASSIGN A BIKE AND INSERT (one transaction, no double booking)
+    ------------------------------------------------------
     BEGIN TRY
         BEGIN TRANSACTION
 
@@ -646,53 +653,65 @@ BEGIN
                             AND r.rent_return_date > @startdate)
         ORDER BY b.bike_id
 
-        IF @bikeid IS NULL
+        IF @bikeid IS NOT NULL
         BEGIN
-            ROLLBACK TRANSACTION
-            PRINT 'Error: No available bike for that category, station and period.'
-            RETURN -11
+            -- return date, extra km and total cost are NOT NULL, so use placeholders
+            -- (expected return, 0 km, estimated cost) until the bike is returned
+            INSERT INTO BikeRental
+                (rent_start_date, rent_duration, rent_return_date, rent_extra_km,
+                 rent_total_cost, rent_memberid, rent_bikeid)
+            VALUES
+                (@startdate, @duration, @expectedreturn, 0, @estcost, @memberid, @bikeid)
+
+            SET @rentid = SCOPE_IDENTITY()
         END
 
-        -- return date, extra km and total cost are NOT NULL, so use placeholders
-        -- (expected return, 0 km, estimated cost) until the bike is returned
-        INSERT INTO BikeRental
-            (rent_start_date, rent_duration, rent_return_date, rent_extra_km,
-             rent_total_cost, rent_memberid, rent_bikeid)
-        VALUES
-            (@startdate, @duration, @expectedreturn, 0, @estcost, @memberid, @bikeid)
-
-        SET @rentid = SCOPE_IDENTITY()
-
         COMMIT TRANSACTION
-        PRINT 'Reservation successful. Rent ID: ' + CAST(@rentid AS VARCHAR(10))
-            + ', Bike: ' + @bikeid
-        RETURN 0
     END TRY
     BEGIN CATCH
         IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
-        PRINT 'Error: ' + ERROR_MESSAGE()
+        SET @rentid = NULL
+        SET @bikeid = NULL
+        SET @msg = ERROR_MESSAGE()
+        RAISERROR('Reservation failed: %s', 16, 1, @msg)
         RETURN -99
     END CATCH
+
+    IF @bikeid IS NULL
+    BEGIN
+        RAISERROR('No available bike for that category, station and period.', 16, 1)
+        RETURN -3
+    END
+
+    PRINT 'Reservation successful. Rent ID: ' + CAST(@rentid AS VARCHAR(10)) + ', Bike: ' + @bikeid
+    RETURN 0
 END
 GO
 
-/** Test cases (use future dates) **/
+/*
+-- TEST CASES (run one at a time for the demo, use future dates)
 DECLARE @rid INT, @bid CHAR(5), @rc INT
 
--- success: M00003 (licence 2) books C3 at S01 (Ang Mo Kio)
+-- success: M00003 (licence 2) books C3 at S01 (expect 0)
 EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 08:00',2,@rid OUTPUT,@bid OUTPUT
 SELECT @rc AS ReturnCode, @rid AS RentID, @bid AS BikeID
 
--- fail: Pending member
+-- Pending member (expect -3)
 EXEC @rc = uspReserveBike 'M00001','C1','S06','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
--- fail: licence 2B on category C3
+SELECT @rc AS ReturnCode
+-- licence 2B on category C3 (expect -3)
 EXEC @rc = uspReserveBike 'M00002','C3','S01','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
--- fail: pickup before 7am
+SELECT @rc AS ReturnCode
+-- pickup before 7am (expect -1)
 EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/01/05 06:00',1,@rid OUTPUT,@bid OUTPUT
--- fail: double booking (same bike, overlapping dates, only 1 C3 bike at S01)
+SELECT @rc AS ReturnCode
+-- member not found (expect -2)
+EXEC @rc = uspReserveBike 'M99999','C3','S01','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+SELECT @rc AS ReturnCode
+-- double booking, only 1 C3 bike at S01 (expect -3)
 EXEC @rc = uspReserveBike 'M00006','C3','S01','2027/01/06 08:00',1,@rid OUTPUT,@bid OUTPUT
--- fail: no bike at station for that category
-EXEC @rc = uspReserveBike 'M00003','C3','S02','2027/01/05 08:00',1,@rid OUTPUT,@bid OUTPUT
+SELECT @rc AS ReturnCode
+*/
 GO
 
 /**=================================================**/
@@ -831,6 +850,7 @@ END
 GO
 
 /** Test cases for uspReturnBike **/
+/*
 DECLARE @rid INT, @bid CHAR(5), @rc INT, @cost SMALLMONEY
 
 -- reserve 2 days, return on time with 30km (no extra km, no late fee)
@@ -861,4 +881,249 @@ SELECT @rc AS ReturnCode
 EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/04/01 08:00',1,@rid OUTPUT,@bid OUTPUT
 EXEC @rc = uspReturnBike @rid, '2027/03/31 18:00', 10, @cost OUTPUT
 SELECT @rc AS ReturnCode
+*/
+GO
+
+
+/**=================================================**/
+/** TEAM: VIEWS AND TRIGGERS                        **/
+/** S10268696E - Aniq Hariss Bin Srajudeen          **/
+/** S10273523H - Ng Kai Jie Keith                   **/
+/** S10275534H - Lennox Low                         **/
+/**=================================================**/
+
+/**-------------------------------------------------**/
+/** VIEW 1: vwAvailableBikes                        **/
+/** What members see when picking a bike to book:   **/
+/** only Available bikes, with the category rates,  **/
+/** licence needed and the station/zone. Plate      **/
+/** number is left out (members don't need it).     **/
+/**-------------------------------------------------**/
+IF OBJECT_ID('dbo.vwAvailableBikes', 'V') IS NOT NULL
+    DROP VIEW dbo.vwAvailableBikes
+GO
+
+CREATE VIEW dbo.vwAvailableBikes
+AS
+SELECT b.bike_id, b.bike_brand, b.bike_model, b.bike_engine_cc,
+       c.cat_id, c.cat_engine_cc, c.cat_licence_class,
+       c.cat_rental_rate, c.cat_distance_rate, c.cat_late_penalty_rate,
+       s.stat_id, s.stat_address, s.stat_zone
+FROM Motorbike b
+     INNER JOIN BikeCategory c ON b.bike_category = c.cat_id
+     INNER JOIN BikeStation  s ON b.bike_station  = s.stat_id
+WHERE b.bike_status = 'Available'
+GO
+
+/**-------------------------------------------------**/
+/** VIEW 2: vwMemberDirectory                       **/
+/** Security view for front-desk staff: shows       **/
+/** contact + status but hides NRIC, date of birth  **/
+/** and home address. Staff get SELECT on this view **/
+/** instead of the Member table.                    **/
+/**-------------------------------------------------**/
+IF OBJECT_ID('dbo.vwMemberDirectory', 'V') IS NOT NULL
+    DROP VIEW dbo.vwMemberDirectory
+GO
+
+CREATE VIEW dbo.vwMemberDirectory
+AS
+SELECT mem_id, mem_name, mem_contact, mem_email, mem_licence_class,
+       mem_join_date, mem_status, mem_status_effective_date
+FROM Member
+GO
+
+/**-------------------------------------------------**/
+/** VIEW 3: vwRentalSummary                         **/
+/** One row per rental with member, bike, category  **/
+/** and station names joined in, plus the due time  **/
+/** (7pm on the last day). For reservations not yet **/
+/** returned, return date / extra km / cost are the **/
+/** placeholders set by uspReserveBike.             **/
+/**-------------------------------------------------**/
+IF OBJECT_ID('dbo.vwRentalSummary', 'V') IS NOT NULL
+    DROP VIEW dbo.vwRentalSummary
+GO
+
+CREATE VIEW dbo.vwRentalSummary
+AS
+SELECT r.rent_id,
+       m.mem_id, m.mem_name,
+       b.bike_id, b.bike_brand, b.bike_model,
+       c.cat_id, s.stat_id, s.stat_address,
+       r.rent_start_date, r.rent_duration,
+       DATEADD(HOUR, 19, CAST(CAST(DATEADD(DAY, r.rent_duration - 1, r.rent_start_date) AS DATE) AS SMALLDATETIME)) AS rent_due_date,
+       r.rent_return_date, r.rent_extra_km, r.rent_total_cost
+FROM BikeRental r
+     INNER JOIN Member       m ON r.rent_memberid = m.mem_id
+     INNER JOIN Motorbike    b ON r.rent_bikeid   = b.bike_id
+     INNER JOIN BikeCategory c ON b.bike_category = c.cat_id
+     INNER JOIN BikeStation  s ON b.bike_station  = s.stat_id
+GO
+
+/**-------------------------------------------------**/
+/** TRIGGER 1: trgBikeRental_CheckInsert            **/
+/** AFTER INSERT on BikeRental. Safety net so the   **/
+/** rental rules still hold even if someone skips   **/
+/** uspReserveBike and INSERTs directly. If any new **/
+/** row breaks a rule, the whole insert is rolled   **/
+/** back. Works for multi-row inserts (uses EXISTS  **/
+/** on the inserted table).                         **/
+/**-------------------------------------------------**/
+IF OBJECT_ID('dbo.trgBikeRental_CheckInsert', 'TR') IS NOT NULL
+    DROP TRIGGER dbo.trgBikeRental_CheckInsert
+GO
+
+CREATE TRIGGER dbo.trgBikeRental_CheckInsert
+ON BikeRental
+AFTER INSERT
+AS
+BEGIN
+    SET NOCOUNT ON
+
+    -- duration must be at least 1 day
+    IF EXISTS (SELECT 1 FROM inserted WHERE rent_duration < 1)
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Rental duration must be at least 1 day.', 16, 1)
+        RETURN
+    END
+
+    -- pickup between 7am and 7pm
+    IF EXISTS (SELECT 1 FROM inserted
+               WHERE CAST(rent_start_date AS TIME) < '07:00'
+                  OR CAST(rent_start_date AS TIME) > '19:00')
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Pickup time must be between 7:00am and 7:00pm.', 16, 1)
+        RETURN
+    END
+
+    -- member must be Active
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN Member m ON i.rent_memberid = m.mem_id
+               WHERE m.mem_status <> 'Active')
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Only Active members can rent a motorbike.', 16, 1)
+        RETURN
+    END
+
+    -- member must be 22 to 65 on the start date
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN Member m ON i.rent_memberid = m.mem_id
+               WHERE NOT (m.mem_dob <= DATEADD(YEAR, -22, i.rent_start_date)
+                      AND m.mem_dob >  DATEADD(YEAR, -66, i.rent_start_date)))
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Member must be between 22 and 65 years old to rent.', 16, 1)
+        RETURN
+    END
+
+    -- licence must cover the bike category (2 > 2A > 2B)
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN Member m       ON i.rent_memberid = m.mem_id
+                    INNER JOIN Motorbike b    ON i.rent_bikeid   = b.bike_id
+                    INNER JOIN BikeCategory c ON b.bike_category = c.cat_id
+               WHERE (CASE m.mem_licence_class WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 0 END)
+                   < (CASE c.cat_licence_class WHEN '2B' THEN 1 WHEN '2A' THEN 2 WHEN '2' THEN 3 ELSE 99 END))
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Member licence class is not qualified for this motorbike category.', 16, 1)
+        RETURN
+    END
+
+    -- bike must be Available
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN Motorbike b ON i.rent_bikeid = b.bike_id
+               WHERE b.bike_status <> 'Available')
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Motorbike is not available for rent.', 16, 1)
+        RETURN
+    END
+
+    -- no double booking: new rental must not overlap another rental of the same bike
+    -- (AFTER trigger, so the new row is already in BikeRental, hence rent_id <> i.rent_id)
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN BikeRental r ON r.rent_bikeid = i.rent_bikeid
+                                           AND r.rent_id    <> i.rent_id
+               WHERE r.rent_start_date  < i.rent_return_date
+                 AND r.rent_return_date > i.rent_start_date)
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Motorbike is already booked for an overlapping period.', 16, 1)
+        RETURN
+    END
+END
+GO
+
+/**-------------------------------------------------**/
+/** TRIGGER 2: trgMotorbike_ProtectBookings         **/
+/** AFTER UPDATE on Motorbike. A bike with upcoming **/
+/** reservations (start date in the future) cannot  **/
+/** be set to 'Not Available' or moved to another   **/
+/** station/category, otherwise the member turns up **/
+/** and the bike isn't there. Also makes sure       **/
+/** bike_status only holds the 2 allowed values.    **/
+/**-------------------------------------------------**/
+IF OBJECT_ID('dbo.trgMotorbike_ProtectBookings', 'TR') IS NOT NULL
+    DROP TRIGGER dbo.trgMotorbike_ProtectBookings
+GO
+
+CREATE TRIGGER dbo.trgMotorbike_ProtectBookings
+ON Motorbike
+AFTER INSERT, UPDATE
+AS
+BEGIN
+    SET NOCOUNT ON
+
+    IF EXISTS (SELECT 1 FROM inserted
+               WHERE bike_status NOT IN ('Available', 'Not Available'))
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Motorbike status must be ''Available'' or ''Not Available''.', 16, 1)
+        RETURN
+    END
+
+    -- only UPDATEs have rows in deleted (the old values)
+    IF EXISTS (SELECT 1 FROM inserted i
+                    INNER JOIN deleted d ON i.bike_id = d.bike_id
+               WHERE (   (i.bike_status = 'Not Available' AND d.bike_status = 'Available')
+                      OR i.bike_station  <> d.bike_station
+                      OR i.bike_category <> d.bike_category)
+                 AND EXISTS (SELECT 1 FROM BikeRental r
+                             WHERE r.rent_bikeid = i.bike_id
+                               AND r.rent_start_date > GETDATE()))
+    BEGIN
+        ROLLBACK TRANSACTION
+        RAISERROR('Motorbike has upcoming reservations. Cancel or reassign them before changing its status, station or category.', 16, 1)
+        RETURN
+    END
+END
+GO
+
+/*
+-- TEAM TEST CASES (run after the lecturer script + this file)
+
+-- views
+SELECT * FROM vwAvailableBikes WHERE stat_zone = 'East'
+SELECT * FROM vwMemberDirectory WHERE mem_status = 'Active'
+SELECT * FROM vwRentalSummary ORDER BY rent_start_date
+
+-- trigger 1: direct INSERT by a Pending member (blocked)
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00',1,'2027/01/10 19:00',0,50,'M00001','B0001')
+-- trigger 1: direct INSERT on a 'Not Available' bike (blocked)
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00',1,'2027/01/10 19:00',0,60,'M00005','B0006')
+-- trigger 1: direct INSERT overlapping the sample rental of B0003 on 12-15 Dec (blocked)
+INSERT INTO BikeRental VALUES ('2026/12/13 08:00',1,'2026/12/13 19:00',0,80,'M00003','B0003')
+
+-- trigger 2: B0003 has a reservation on 12 Dec 2026, so this is blocked
+UPDATE Motorbike SET bike_status = 'Not Available' WHERE bike_id = 'B0003'
+-- trigger 2: bad status value (blocked)
+UPDATE Motorbike SET bike_status = 'Broken' WHERE bike_id = 'B0008'
+-- trigger 2: B0008 has no upcoming rentals, so this works (set it back after)
+UPDATE Motorbike SET bike_status = 'Not Available' WHERE bike_id = 'B0008'
+UPDATE Motorbike SET bike_status = 'Available' WHERE bike_id = 'B0008'
+*/
 GO
