@@ -839,18 +839,39 @@ GO
 
 /**=================================================**/
 /** RETURN                                          **/
-/** Student: S10275534H        - Lennox low         **/
-/** Stored Procedure: uspReturnBike                 **/
+/** Student: S10275534H - Lennox Low                **/
+/** Stored Procedure: uspReturnBike (UPDATE)        **/
+/**                                                 **/
+/** What it does: when a bike comes back, takes the **/
+/** rent id, return date/time and total km driven.  **/
+/** Works out extra km, late hours and the total    **/
+/** cost, then updates the BikeRental row. Gives    **/
+/** back the total cost.                            **/
+/**                                                 **/
+/** Return codes: 0 ok, -1 invalid input,           **/
+/**   -2 not found, -3 business rule, -99 error     **/
+/**                                                 **/
+/** Sections inside the proc:                       **/
+/**   [1] Input validation              -> -1       **/
+/**   [2] Find the rental + category rates -> -2    **/
+/**   [3] Business rules                -> -3       **/
+/**   [4] Extra km                                  **/
+/**   [5] Late hours                                **/
+/**   [6] Work out cost + update (transaction)      **/
+/**   [7] Error handling (CATCH)        -> -99      **/
+/**   [8] Result                        -> -3 / 0   **/
 /**=================================================**/
-IF EXISTS (SELECT * FROM SYSOBJECTS WHERE NAME='uspReturnBike' AND TYPE='P')
-DROP PROCEDURE uspReturnBike
+
+-- drop the old version first so this script can be re-run
+IF OBJECT_ID('dbo.uspReturnBike', 'P') IS NOT NULL
+    DROP PROCEDURE dbo.uspReturnBike
 GO
 
-CREATE PROCEDURE uspReturnBike
-    @rentid      INT,
-    @returndate  SMALLDATETIME,
-    @totalkm     INT,
-    @totalcost   SMALLMONEY OUTPUT
+CREATE PROCEDURE dbo.uspReturnBike
+    @rentid      INT,             -- which rental is being returned
+    @returndate  SMALLDATETIME,   -- date + time the bike came back
+    @totalkm     INT,             -- total km driven over the whole rental
+    @totalcost   SMALLMONEY OUTPUT  -- final cost if successful
 AS
 BEGIN
     SET NOCOUNT ON
@@ -860,21 +881,23 @@ BEGIN
     DECLARE @currentreturn SMALLDATETIME, @currentextra TINYINT
     DECLARE @dailyrate SMALLMONEY, @distrate SMALLMONEY, @penaltyrate SMALLMONEY
     DECLARE @duedate SMALLDATETIME, @extrakm INT, @latehours INT
+    DECLARE @updated INT, @msg VARCHAR(400)
+    SET @updated = 0
 
-    -- 1. Input checks
+    -- [1] INPUT VALIDATION (return -1)
     IF @rentid IS NULL OR @returndate IS NULL OR @totalkm IS NULL
     BEGIN
-        PRINT 'Error: Rent ID, return date and kilometres driven must all be provided.'
+        RAISERROR('Rent ID, return date and kilometres driven must all be provided.', 16, 1)
         RETURN -1
     END
 
     IF @totalkm < 0
     BEGIN
-        PRINT 'Error: Kilometres driven cannot be negative.'
+        RAISERROR('Kilometres driven cannot be negative.', 16, 1)
         RETURN -1
     END
 
-    -- 2. Find the rental and the rates for the bike category
+    -- [2] FIND THE RENTAL + THE RATES FOR ITS CATEGORY (return -2)
     SELECT @startdate     = r.rent_start_date,
            @duration      = r.rent_duration,
            @currentreturn = r.rent_return_date,
@@ -889,50 +912,51 @@ BEGIN
 
     IF @startdate IS NULL
     BEGIN
-        PRINT 'Error: Rental ' + CAST(@rentid AS VARCHAR(10)) + ' does not exist.'
+        RAISERROR('Rental %d does not exist.', 16, 1, @rentid)
         RETURN -2
     END
 
-    -- Due time is 7pm on the last day of the booking
+    -- due time is 7pm on the last day of the booking
     SET @duedate = DATEADD(HOUR, 19,
                      CAST(CAST(DATEADD(DAY, @duration - 1, @startdate) AS DATE) AS SMALLDATETIME))
 
-    -- 3. Business rules
+    -- [3] BUSINESS RULES (return -3)
+    -- a rental that still has the placeholders from uspReserveBike is not returned yet
     IF @currentreturn <> @duedate OR @currentextra <> 0
     BEGIN
-        PRINT 'Error: Rental ' + CAST(@rentid AS VARCHAR(10)) + ' has already been returned.'
+        RAISERROR('Rental %d has already been returned.', 16, 1, @rentid)
         RETURN -3
     END
 
     IF @returndate < @startdate
     BEGIN
-        PRINT 'Error: Return date and time cannot be before the rental start.'
+        RAISERROR('Return date and time cannot be before the rental start.', 16, 1)
         RETURN -3
     END
 
     IF CAST(@returndate AS TIME) < '07:00'
     BEGIN
-        PRINT 'Error: Return time cannot be before 7:00am.'
+        RAISERROR('Return time cannot be before 7:00am.', 16, 1)
         RETURN -3
     END
 
-    -- 4. Extra distance (20km free for each day booked)
+    -- [4] EXTRA KM (20km free for each day booked, never below 0)
     SET @extrakm = @totalkm - (20 * @duration)
     IF @extrakm < 0 SET @extrakm = 0
 
+    -- rent_extra_km is a tinyint, so 255 is the most it can hold
     IF @extrakm > 255
     BEGIN
-        PRINT 'Error: Extra distance of ' + CAST(@extrakm AS VARCHAR(10))
-            + 'km is too high to record (maximum 255km).'
+        RAISERROR('Extra distance of %d km is too high to record (maximum 255 km).', 16, 1, @extrakm)
         RETURN -3
     END
 
-    -- 5. Late hours (part of an hour counts as a full hour)
+    -- [5] LATE HOURS (part of an hour counts as a full hour)
     SET @latehours = 0
     IF @returndate > @duedate
         SET @latehours = CEILING(DATEDIFF(MINUTE, @duedate, @returndate) / 60.0)
 
-    -- 6. Update the rental
+    -- [6] WORK OUT COST + UPDATE (one transaction)
     BEGIN TRY
         BEGIN TRANSACTION
 
@@ -940,6 +964,7 @@ BEGIN
                        + (@extrakm * @distrate)
                        + (@latehours * @penaltyrate)
 
+        -- the 2 extra conditions make sure nobody returned it while we were working it out
         UPDATE BikeRental
         SET rent_return_date = @returndate,
             rent_extra_km    = @extrakm,
@@ -948,62 +973,93 @@ BEGIN
           AND rent_return_date = @currentreturn
           AND rent_extra_km = @currentextra
 
-        IF @@ROWCOUNT = 0
-        BEGIN
-            ROLLBACK TRANSACTION
-            SET @totalcost = NULL
-            PRINT 'Error: Rental was changed by someone else. Please try again.'
-            RETURN -3
-        END
+        SET @updated = @@ROWCOUNT
 
-        COMMIT TRANSACTION
-        PRINT 'Return recorded. Rent ID: ' + CAST(@rentid AS VARCHAR(10))
-            + ', Extra km: ' + CAST(@extrakm AS VARCHAR(10))
-            + ', Late hours: ' + CAST(@latehours AS VARCHAR(10))
-            + ', Total cost: $' + CAST(@totalcost AS VARCHAR(20))
-        RETURN 0
+        IF @updated = 0
+            ROLLBACK TRANSACTION
+        ELSE
+            COMMIT TRANSACTION
     END TRY
+    -- [7] ERROR HANDLING (return -99)
     BEGIN CATCH
         IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
         SET @totalcost = NULL
-        PRINT 'Error: ' + ERROR_MESSAGE()
+        SET @msg = ERROR_MESSAGE()
+        RAISERROR('Return failed: %s', 16, 1, @msg)
         RETURN -99
     END CATCH
+
+    -- [8] RESULT
+    IF @updated = 0
+    BEGIN
+        SET @totalcost = NULL
+        RAISERROR('Rental %d was changed by someone else. Please try again.', 16, 1, @rentid)
+        RETURN -3
+    END
+
+    PRINT 'Return recorded. Rent ID: ' + CAST(@rentid AS VARCHAR(10))
+        + ', Extra km: ' + CAST(@extrakm AS VARCHAR(10))
+        + ', Late hours: ' + CAST(@latehours AS VARCHAR(10))
+        + ', Total cost: $' + CAST(@totalcost AS VARCHAR(20))
+    RETURN 0
 END
 GO
 
-/** Test cases for uspReturnBike **/
+/**=====================================================**/
+/**  TEST SCRIPT: uspReturnBike                          **/
+/**  (run one block at a time for the demo)              **/
+/**  Uncomment to use. Tests change data, so do not      **/
+/**  leave them active in the final team script.         **/
+/**  Run E. CLEANUP after so the tests can be run again. **/
+/**=====================================================**/
 /*
+-- A. SUCCESS (expect 0)
 DECLARE @rid INT, @bid CHAR(5), @rc INT, @cost SMALLMONEY
-
--- reserve 2 days, return on time with 30km (no extra km, no late fee)
-EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/02/01 08:00',2,@rid OUTPUT,@bid OUTPUT
+-- A1 2 days, back on time with 30km (no extra km, no late fee, cost = 2 days x daily rate)
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/02/01 08:00', 2, @rid OUTPUT, @bid OUTPUT
 EXEC @rc = uspReturnBike @rid, '2027/02/02 18:00', 30, @cost OUTPUT
 SELECT @rc AS ReturnCode, @cost AS TotalCost
 SELECT * FROM BikeRental WHERE rent_id = @rid
-
--- returning the same rental again (expect -3)
-EXEC @rc = uspReturnBike @rid, '2027/02/02 18:00', 30, @cost OUTPUT
-SELECT @rc AS ReturnCode
-
--- reserve 2 days, return 1.5 hours late with 100km (60 extra km, 2 late hours)
-EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/03/01 08:00',2,@rid OUTPUT,@bid OUTPUT
+-- A2 2 days, 1.5 hours late with 100km (40 free km -> 60 extra km, 2 late hours)
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/03/01 08:00', 2, @rid OUTPUT, @bid OUTPUT
 EXEC @rc = uspReturnBike @rid, '2027/03/02 20:30', 100, @cost OUTPUT
 SELECT @rc AS ReturnCode, @cost AS TotalCost
 SELECT * FROM BikeRental WHERE rent_id = @rid
 
--- rental does not exist (expect -2)
-EXEC @rc = uspReturnBike 99999, '2027/03/02 18:00', 30, @cost OUTPUT
+-- B. INVALID INPUT (expect -1)
+-- B1 missing return date
+EXEC @rc = uspReturnBike @rid, NULL, 30, @cost OUTPUT
 SELECT @rc AS ReturnCode
-
--- negative km (expect -1)
+-- B2 negative km
 EXEC @rc = uspReturnBike @rid, '2027/03/02 18:00', -5, @cost OUTPUT
 SELECT @rc AS ReturnCode
 
--- return before the start date (expect -3)
-EXEC @rc = uspReserveBike 'M00003','C3','S01','2027/04/01 08:00',1,@rid OUTPUT,@bid OUTPUT
+-- C. NOT FOUND (expect -2)
+-- C1 rental does not exist
+EXEC @rc = uspReturnBike 99999, '2027/03/02 18:00', 30, @cost OUTPUT
+SELECT @rc AS ReturnCode
+
+-- D. BUSINESS RULES (expect -3)
+-- D1 returning A1 again (already returned)
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/05/01 08:00', 1, @rid OUTPUT, @bid OUTPUT
+EXEC @rc = uspReturnBike @rid, '2027/05/01 18:00', 10, @cost OUTPUT
+EXEC @rc = uspReturnBike @rid, '2027/05/01 18:00', 10, @cost OUTPUT
+SELECT @rc AS ReturnCode
+-- D2 return before the start date
+EXEC @rc = uspReserveBike 'M00003', 'C3', 'S01', '2027/04/01 08:00', 1, @rid OUTPUT, @bid OUTPUT
 EXEC @rc = uspReturnBike @rid, '2027/03/31 18:00', 10, @cost OUTPUT
 SELECT @rc AS ReturnCode
+-- D3 return time before 7am
+EXEC @rc = uspReturnBike @rid, '2027/04/01 06:00', 10, @cost OUTPUT
+SELECT @rc AS ReturnCode
+-- D4 extra distance over 255km (400km - 20km free = 380km extra)
+EXEC @rc = uspReturnBike @rid, '2027/04/01 18:00', 400, @cost OUTPUT
+SELECT @rc AS ReturnCode
+
+-- E. CLEANUP (removes the bookings made by these tests)
+DELETE FROM BikeRental
+WHERE rent_memberid = 'M00003'
+  AND rent_start_date IN ('2027/02/01 08:00', '2027/03/01 08:00', '2027/04/01 08:00', '2027/05/01 08:00')
 */
 GO
 
