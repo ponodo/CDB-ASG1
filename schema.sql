@@ -1013,37 +1013,61 @@ GO
 /** S10268696E - Aniq Hariss Bin Srajudeen          **/
 /** S10273523H - Ng Kai Jie Keith                   **/
 /** S10275534H - Lennox Low                         **/
+/**                                                 **/
+/** Contents:                                       **/
+/**   VIEW 1    vwAvailableBikes    (for members)   **/
+/**   VIEW 2    vwMemberDirectory   (security view) **/
+/**   VIEW 3    vwRentalSummary     (for staff)     **/
+/**   TRIGGER 1 trgBikeRental_CheckInsert           **/
+/**   TRIGGER 2 trgMotorbike_ProtectBookings        **/
+/**   TEST SCRIPT for all of the above              **/
 /**=================================================**/
 
 /**-------------------------------------------------**/
 /** VIEW 1: vwAvailableBikes                        **/
-/** What members see when picking a bike to book:   **/
-/** only Available bikes, with the category rates,  **/
-/** licence needed and the station/zone. Plate      **/
-/** number is left out (members don't need it).     **/
+/** Who uses it: members picking a bike to book.    **/
+/** What it shows: only Available bikes, with the   **/
+/** category rates, licence needed and station.     **/
+/** Why: one simple SELECT instead of joining 3     **/
+/** tables every time. Plate number is left out     **/
+/** (members don't need it).                        **/
+/**                                                 **/
+/**   [1] columns from Motorbike (b)                **/
+/**   [2] columns from BikeCategory (c)             **/
+/**   [3] columns from BikeStation (s)              **/
+/**   [4] joins: bike -> its category + station     **/
+/**   [5] filter: Available bikes only              **/
 /**-------------------------------------------------**/
+-- drop the old version first so this script can be re-run
 IF OBJECT_ID('dbo.vwAvailableBikes', 'V') IS NOT NULL
     DROP VIEW dbo.vwAvailableBikes
 GO
 
 CREATE VIEW dbo.vwAvailableBikes
 AS
-SELECT b.bike_id, b.bike_brand, b.bike_model, b.bike_engine_cc,
-       c.cat_id, c.cat_engine_cc, c.cat_licence_class,
-       c.cat_rental_rate, c.cat_distance_rate, c.cat_late_penalty_rate,
-       s.stat_id, s.stat_address, s.stat_zone
+SELECT b.bike_id, b.bike_brand, b.bike_model, b.bike_engine_cc,        -- [1] bike details
+       c.cat_id, c.cat_engine_cc, c.cat_licence_class,                 -- [2] category + licence needed
+       c.cat_rental_rate, c.cat_distance_rate, c.cat_late_penalty_rate,--     and the 3 rates
+       s.stat_id, s.stat_address, s.stat_zone                          -- [3] where to pick it up
 FROM Motorbike b
-     INNER JOIN BikeCategory c ON b.bike_category = c.cat_id
+     INNER JOIN BikeCategory c ON b.bike_category = c.cat_id           -- [4] joins
      INNER JOIN BikeStation  s ON b.bike_station  = s.stat_id
-WHERE b.bike_status = 'Available'
+WHERE b.bike_status = 'Available'                                      -- [5] filter
 GO
 
 /**-------------------------------------------------**/
 /** VIEW 2: vwMemberDirectory                       **/
-/** Security view for front-desk staff: shows       **/
-/** contact + status but hides NRIC, date of birth  **/
-/** and home address. Staff get SELECT on this view **/
-/** instead of the Member table.                    **/
+/** Who uses it: front-desk staff.                  **/
+/** What it shows: member contact + status.         **/
+/** Why (security): it HIDES NRIC, date of birth    **/
+/** and home address. Staff get SELECT permission   **/
+/** on this view only, not on the Member table, so  **/
+/** they can never see the private columns.         **/
+/**   e.g. GRANT SELECT ON vwMemberDirectory TO FrontDesk **/
+/**                                                 **/
+/**   [1] columns shown (safe ones only)            **/
+/**   [2] columns hidden: mem_nric, mem_dob,        **/
+/**       mem_address (just not selected)           **/
 /**-------------------------------------------------**/
 IF OBJECT_ID('dbo.vwMemberDirectory', 'V') IS NOT NULL
     DROP VIEW dbo.vwMemberDirectory
@@ -1051,18 +1075,27 @@ GO
 
 CREATE VIEW dbo.vwMemberDirectory
 AS
-SELECT mem_id, mem_name, mem_contact, mem_email, mem_licence_class,
+SELECT mem_id, mem_name, mem_contact, mem_email, mem_licence_class,    -- [1] safe columns
        mem_join_date, mem_status, mem_status_effective_date
-FROM Member
+FROM Member                                                            -- [2] NRIC/DOB/address left out
 GO
 
 /**-------------------------------------------------**/
 /** VIEW 3: vwRentalSummary                         **/
-/** One row per rental with member, bike, category  **/
-/** and station names joined in, plus the due time  **/
-/** (7pm on the last day). For reservations not yet **/
-/** returned, return date / extra km / cost are the **/
-/** placeholders set by uspReserveBike.             **/
+/** Who uses it: staff checking bookings/returns.   **/
+/** What it shows: one row per rental with member,  **/
+/** bike, category and station joined in, plus the  **/
+/** due time (7pm on the last day).                 **/
+/** Note: for bookings not yet returned, return     **/
+/** date / extra km / cost are the placeholders set **/
+/** by uspReserveBike (due time, 0 km, estimate).   **/
+/**                                                 **/
+/**   [1] rental id                                 **/
+/**   [2] who rented (Member)                       **/
+/**   [3] which bike, category, station             **/
+/**   [4] booking dates + calculated due time       **/
+/**   [5] return details + cost                     **/
+/**   [6] joins across all 5 tables                 **/
 /**-------------------------------------------------**/
 IF OBJECT_ID('dbo.vwRentalSummary', 'V') IS NOT NULL
     DROP VIEW dbo.vwRentalSummary
@@ -1070,14 +1103,15 @@ GO
 
 CREATE VIEW dbo.vwRentalSummary
 AS
-SELECT r.rent_id,
-       m.mem_id, m.mem_name,
-       b.bike_id, b.bike_brand, b.bike_model,
+SELECT r.rent_id,                                                      -- [1]
+       m.mem_id, m.mem_name,                                           -- [2]
+       b.bike_id, b.bike_brand, b.bike_model,                          -- [3]
        c.cat_id, s.stat_id, s.stat_address,
-       r.rent_start_date, r.rent_duration,
+       r.rent_start_date, r.rent_duration,                             -- [4]
+       -- due = 7pm on the last day, e.g. start 5 Jan, 2 days -> 6 Jan 7pm
        DATEADD(HOUR, 19, CAST(CAST(DATEADD(DAY, r.rent_duration - 1, r.rent_start_date) AS DATE) AS SMALLDATETIME)) AS rent_due_date,
-       r.rent_return_date, r.rent_extra_km, r.rent_total_cost
-FROM BikeRental r
+       r.rent_return_date, r.rent_extra_km, r.rent_total_cost          -- [5]
+FROM BikeRental r                                                      -- [6]
      INNER JOIN Member       m ON r.rent_memberid = m.mem_id
      INNER JOIN Motorbike    b ON r.rent_bikeid   = b.bike_id
      INNER JOIN BikeCategory c ON b.bike_category = c.cat_id
@@ -1086,12 +1120,27 @@ GO
 
 /**-------------------------------------------------**/
 /** TRIGGER 1: trgBikeRental_CheckInsert            **/
-/** AFTER INSERT on BikeRental. Safety net so the   **/
-/** rental rules still hold even if someone skips   **/
-/** uspReserveBike and INSERTs directly. If any new **/
-/** row breaks a rule, the whole insert is rolled   **/
-/** back. Works for multi-row inserts (uses EXISTS  **/
-/** on the inserted table).                         **/
+/** Fires: AFTER INSERT on BikeRental.              **/
+/** Why: safety net. uspReserveBike already checks  **/
+/** the rules, but someone could skip it and INSERT **/
+/** straight into the table. This trigger checks    **/
+/** the same rules on ANY insert. If a new row      **/
+/** breaks a rule, the whole insert is undone.      **/
+/**                                                 **/
+/** How: "inserted" is a temp table SQL Server      **/
+/** gives the trigger, holding the new row(s).      **/
+/** We use IF EXISTS on it, so it also works when   **/
+/** many rows are inserted at once.                 **/
+/** ROLLBACK TRANSACTION undoes the insert, then    **/
+/** RAISERROR tells the user why.                   **/
+/**                                                 **/
+/**   [1] duration at least 1 day                   **/
+/**   [2] pickup between 7am and 7pm                **/
+/**   [3] member must be Active                     **/
+/**   [4] member aged 22 to 65                      **/
+/**   [5] licence high enough for the category      **/
+/**   [6] bike must be Available                    **/
+/**   [7] no double booking (overlapping dates)     **/
 /**-------------------------------------------------**/
 IF OBJECT_ID('dbo.trgBikeRental_CheckInsert', 'TR') IS NOT NULL
     DROP TRIGGER dbo.trgBikeRental_CheckInsert
@@ -1104,7 +1153,7 @@ AS
 BEGIN
     SET NOCOUNT ON
 
-    -- duration must be at least 1 day
+    -- [1] duration must be at least 1 day
     IF EXISTS (SELECT 1 FROM inserted WHERE rent_duration < 1)
     BEGIN
         ROLLBACK TRANSACTION
@@ -1112,7 +1161,7 @@ BEGIN
         RETURN
     END
 
-    -- pickup between 7am and 7pm
+    -- [2] pickup between 7am and 7pm
     IF EXISTS (SELECT 1 FROM inserted
                WHERE CAST(rent_start_date AS TIME) < '07:00'
                   OR CAST(rent_start_date AS TIME) > '19:00')
@@ -1122,7 +1171,7 @@ BEGIN
         RETURN
     END
 
-    -- member must be Active
+    -- [3] member must be Active (not Pending / Discontinued)
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN Member m ON i.rent_memberid = m.mem_id
                WHERE m.mem_status <> 'Active')
@@ -1132,7 +1181,7 @@ BEGIN
         RETURN
     END
 
-    -- member must be 22 to 65 on the start date
+    -- [4] member must be 22 to 65 on the start date
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN Member m ON i.rent_memberid = m.mem_id
                WHERE NOT (m.mem_dob <= DATEADD(YEAR, -22, i.rent_start_date)
@@ -1143,7 +1192,8 @@ BEGIN
         RETURN
     END
 
-    -- licence must cover the bike category (2 > 2A > 2B)
+    -- [5] licence must cover the bike's category
+    --     turn classes into numbers (2B=1, 2A=2, 2=3), member's must be >= category's
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN Member m       ON i.rent_memberid = m.mem_id
                     INNER JOIN Motorbike b    ON i.rent_bikeid   = b.bike_id
@@ -1156,7 +1206,7 @@ BEGIN
         RETURN
     END
 
-    -- bike must be Available
+    -- [6] bike must be Available
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN Motorbike b ON i.rent_bikeid = b.bike_id
                WHERE b.bike_status <> 'Available')
@@ -1166,8 +1216,9 @@ BEGIN
         RETURN
     END
 
-    -- no double booking: new rental must not overlap another rental of the same bike
-    -- (AFTER trigger, so the new row is already in BikeRental, hence rent_id <> i.rent_id)
+    -- [7] no double booking: new rental must not overlap another rental of the same bike
+    --     overlap = other starts before new one ends AND other ends after new one starts
+    --     AFTER trigger, so the new row is already in BikeRental -> skip itself (rent_id <> i.rent_id)
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN BikeRental r ON r.rent_bikeid = i.rent_bikeid
                                            AND r.rent_id    <> i.rent_id
@@ -1183,12 +1234,21 @@ GO
 
 /**-------------------------------------------------**/
 /** TRIGGER 2: trgMotorbike_ProtectBookings         **/
-/** AFTER UPDATE on Motorbike. A bike with upcoming **/
-/** reservations (start date in the future) cannot  **/
-/** be set to 'Not Available' or moved to another   **/
-/** station/category, otherwise the member turns up **/
-/** and the bike isn't there. Also makes sure       **/
-/** bike_status only holds the 2 allowed values.    **/
+/** Fires: AFTER INSERT, UPDATE on Motorbike.       **/
+/** Why: if a bike has upcoming bookings and staff  **/
+/** mark it 'Not Available' or move it to another   **/
+/** station/category, the member turns up and the   **/
+/** bike isn't there. This trigger stops that.      **/
+/**                                                 **/
+/** How: "inserted" = new values, "deleted" = old   **/
+/** values (only UPDATE has rows in deleted).       **/
+/** Comparing them tells us what changed.           **/
+/**                                                 **/
+/**   [1] status can only be 'Available' or         **/
+/**       'Not Available' (insert + update)         **/
+/**   [2] find what changed (old vs new)            **/
+/**   [3] block it if the bike has upcoming         **/
+/**       bookings (start date in the future)       **/
 /**-------------------------------------------------**/
 IF OBJECT_ID('dbo.trgMotorbike_ProtectBookings', 'TR') IS NOT NULL
     DROP TRIGGER dbo.trgMotorbike_ProtectBookings
@@ -1201,6 +1261,7 @@ AS
 BEGIN
     SET NOCOUNT ON
 
+    -- [1] only the 2 allowed status values
     IF EXISTS (SELECT 1 FROM inserted
                WHERE bike_status NOT IN ('Available', 'Not Available'))
     BEGIN
@@ -1209,7 +1270,9 @@ BEGIN
         RETURN
     END
 
-    -- only UPDATEs have rows in deleted (the old values)
+    -- [2] join new (inserted) to old (deleted) values to see what changed:
+    --     Available -> Not Available, OR station changed, OR category changed
+    -- [3] ...and the bike still has a booking that starts in the future
     IF EXISTS (SELECT 1 FROM inserted i
                     INNER JOIN deleted d ON i.bike_id = d.bike_id
                WHERE (   (i.bike_status = 'Not Available' AND d.bike_status = 'Available')
@@ -1226,27 +1289,79 @@ BEGIN
 END
 GO
 
+
+/**=====================================================**/
+/**  TEST SCRIPT: VIEWS AND TRIGGERS                     **/
+/**  (run one block at a time for the demo)              **/
+/**  Uncomment to use. Tests change data, so do not      **/
+/**  leave them active in the final team script.         **/
+/**  Each blocked test ends with GO because a trigger    **/
+/**  ROLLBACK stops the rest of the batch. The red       **/
+/**  "transaction ended in the trigger" message is       **/
+/**  expected, it means the trigger did its job.         **/
+/**  Run E. CLEANUP after so the tests can be run again. **/
+/**=====================================================**/
 /*
--- TEAM TEST CASES (run after the lecturer script + this file)
-
--- views
+-- A. VIEWS
+-- A1 members browse available bikes in the East zone
 SELECT * FROM vwAvailableBikes WHERE stat_zone = 'East'
+-- A2 staff list of Active members (no NRIC / DOB / address columns)
 SELECT * FROM vwMemberDirectory WHERE mem_status = 'Active'
+-- A3 every rental with names and due time
 SELECT * FROM vwRentalSummary ORDER BY rent_start_date
+GO
 
--- trigger 1: direct INSERT by a Pending member (blocked)
-INSERT INTO BikeRental VALUES ('2027/01/10 08:00',1,'2027/01/10 19:00',0,50,'M00001','B0001')
--- trigger 1: direct INSERT on a 'Not Available' bike (blocked)
-INSERT INTO BikeRental VALUES ('2027/01/10 08:00',1,'2027/01/10 19:00',0,60,'M00005','B0006')
--- trigger 1: direct INSERT overlapping the sample rental of B0003 on 12-15 Dec (blocked)
-INSERT INTO BikeRental VALUES ('2026/12/13 08:00',1,'2026/12/13 19:00',0,80,'M00003','B0003')
+-- B. TRIGGER 1 - BLOCKED direct INSERTs (each expect an error, no row added)
+-- B1 duration 0 days
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 0, '2027/01/10 19:00', 0, 0, 'M00003', 'B0004')
+GO
+-- B2 pickup at 6am
+INSERT INTO BikeRental VALUES ('2027/01/10 06:00', 1, '2027/01/10 19:00', 0, 80, 'M00003', 'B0004')
+GO
+-- B3 Pending member M00001
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 1, '2027/01/10 19:00', 0, 50, 'M00001', 'B0001')
+GO
+-- B4 member under 22 (test member, removed in E. CLEANUP)
+INSERT INTO Member VALUES ('M90001', 'S9000001A', 'Young Tester', '2006/01/01', 'Test address', '90000001', 'young@test.com', '2', GETDATE(), 'Active', GETDATE())
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 1, '2027/01/10 19:00', 0, 50, 'M90001', 'B0001')
+GO
+-- B5 licence 2B (M00002) on a C3 bike (B0004)
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 1, '2027/01/10 19:00', 0, 80, 'M00002', 'B0004')
+GO
+-- B6 bike B0006 is Not Available
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 1, '2027/01/10 19:00', 0, 60, 'M00005', 'B0006')
+GO
+-- B7 overlaps the sample rental of B0003 (12-15 Dec 2026)
+INSERT INTO BikeRental VALUES ('2026/12/13 08:00', 1, '2026/12/13 19:00', 0, 80, 'M00003', 'B0003')
+GO
+-- check: none of B1-B7 got in
+SELECT * FROM BikeRental WHERE rent_start_date >= '2027/01/10' OR rent_start_date = '2026/12/13 08:00'
+GO
 
--- trigger 2: B0003 has a reservation on 12 Dec 2026, so this is blocked
-UPDATE Motorbike SET bike_status = 'Not Available' WHERE bike_id = 'B0003'
--- trigger 2: bad status value (blocked)
+-- C. TRIGGER 1 - ALLOWED direct INSERT
+-- C1 valid booking: M00002 (2B) on C1 bike B0001 (C. must run before D.)
+INSERT INTO BikeRental VALUES ('2027/01/10 08:00', 1, '2027/01/10 19:00', 0, 50, 'M00002', 'B0001')
+SELECT * FROM vwRentalSummary WHERE bike_id = 'B0001' AND rent_start_date = '2027/01/10 08:00'
+GO
+
+-- D. TRIGGER 2 - MOTORBIKE CHANGES
+-- D1 B0001 has the upcoming booking from C1 -> can't make it Not Available (blocked)
+UPDATE Motorbike SET bike_status = 'Not Available' WHERE bike_id = 'B0001'
+GO
+-- D2 same bike, can't move it to another station either (blocked)
+UPDATE Motorbike SET bike_station = 'S01' WHERE bike_id = 'B0001'
+GO
+-- D3 invalid status value (blocked)
 UPDATE Motorbike SET bike_status = 'Broken' WHERE bike_id = 'B0008'
--- trigger 2: B0008 has no upcoming rentals, so this works (set it back after)
+GO
+-- D4 B0008 has no upcoming bookings -> allowed, then set it back
 UPDATE Motorbike SET bike_status = 'Not Available' WHERE bike_id = 'B0008'
+SELECT bike_id, bike_status FROM Motorbike WHERE bike_id = 'B0008'
 UPDATE Motorbike SET bike_status = 'Available' WHERE bike_id = 'B0008'
+GO
+
+-- E. CLEANUP (removes the C1 booking and the B4 test member)
+DELETE FROM BikeRental WHERE rent_start_date = '2027/01/10 08:00' AND rent_bikeid = 'B0001'
+DELETE FROM Member WHERE mem_id = 'M90001'
 */
 GO
